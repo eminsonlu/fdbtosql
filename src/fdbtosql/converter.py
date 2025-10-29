@@ -40,15 +40,29 @@ class DatabaseConverter:
         table_info = []
 
         for table_name in tables:
-            row_count = self.fb_reader.get_table_row_count(table_name)
-            schema = self.fb_reader.get_table_schema(table_name)
+            try:
+                row_count = self.fb_reader.get_table_row_count(table_name)
+            except Exception as e:
+                print(f"\nWarning: Could not count rows for {table_name}: {str(e)}")
+                row_count = -1  # Unknown row count
+
+            try:
+                schema = self.fb_reader.get_table_schema(table_name)
+                columns = len(schema.columns)
+                primary_keys = len(schema.primary_keys)
+                foreign_keys = len(schema.foreign_keys)
+            except Exception as e:
+                print(f"\nWarning: Could not get schema for {table_name}: {str(e)}")
+                columns = -1
+                primary_keys = -1
+                foreign_keys = -1
 
             table_info.append({
                 'table': table_name,
                 'rows': row_count,
-                'columns': len(schema.columns),
-                'primary_keys': len(schema.primary_keys),
-                'foreign_keys': len(schema.foreign_keys)
+                'columns': columns,
+                'primary_keys': primary_keys,
+                'foreign_keys': foreign_keys
             })
 
         return table_info
@@ -79,8 +93,17 @@ class DatabaseConverter:
                 schema = self.fb_reader.get_table_schema(table_name)
                 schemas[table_name] = schema
 
-                self.pg_writer.create_table(schema, drop_if_exists=drop_if_exists)
-                created_tables.append(table_name)
+                # Check if table exists
+                if self.pg_writer.table_exists(table_name):
+                    if drop_if_exists:
+                        self.pg_writer.create_table(schema, drop_if_exists=True)
+                        created_tables.append(table_name)
+                    else:
+                        print(f"\nTable {table_name} already exists, will append data to it")
+                        created_tables.append(table_name)
+                else:
+                    self.pg_writer.create_table(schema, drop_if_exists=False)
+                    created_tables.append(table_name)
 
             except Exception as e:
                 error_msg = f"Failed to create table {table_name}: {str(e)}"
@@ -103,7 +126,8 @@ class DatabaseConverter:
 
     def convert_data(self, tables: Optional[List[str]] = None,
                     batch_size: int = 1000,
-                    disable_triggers: bool = True) -> dict:
+                    disable_triggers: bool = True,
+                    truncate_existing: bool = False) -> dict:
         """
         Convert data from Firebird to PostgreSQL
 
@@ -111,6 +135,7 @@ class DatabaseConverter:
             tables: List of specific tables to convert (None for all)
             batch_size: Number of rows to process at a time
             disable_triggers: Whether to disable triggers during insert
+            truncate_existing: Whether to truncate tables before inserting
 
         Returns:
             Dictionary with conversion statistics
@@ -124,11 +149,24 @@ class DatabaseConverter:
             try:
                 schema = self.fb_reader.get_table_schema(table_name)
                 column_names = [col['name'] for col in schema.columns]
-                row_count = self.fb_reader.get_table_row_count(table_name)
+
+                try:
+                    row_count = self.fb_reader.get_table_row_count(table_name)
+                except Exception as count_error:
+                    print(f"\nWarning: Could not count rows for {table_name}, will try to copy anyway")
+                    row_count = None
 
                 if row_count == 0:
                     print(f"\nSkipping {table_name} (no data)")
                     continue
+
+                # Truncate table if requested
+                if truncate_existing:
+                    try:
+                        print(f"\nTruncating {table_name}...")
+                        self.pg_writer.truncate_table(table_name)
+                    except Exception as e:
+                        print(f"\nWarning: Could not truncate {table_name}: {str(e)}")
 
                 # Disable triggers for faster insertion
                 if disable_triggers:
@@ -139,16 +177,45 @@ class DatabaseConverter:
 
                 # Process data in batches
                 rows_copied = 0
-                with tqdm(total=row_count, desc=f"Copying {table_name}") as pbar:
+                pbar = tqdm(total=row_count, desc=f"Copying {table_name}") if row_count else None
+
+                try:
                     for batch in self.fb_reader.get_table_data(table_name, batch_size):
+                        # Convert BlobReader objects to bytes
+                        processed_batch = []
+                        for row in batch:
+                            processed_row = []
+                            for value in row:
+                                # Check if value is a BlobReader (BLOB field)
+                                if hasattr(value, 'read'):
+                                    try:
+                                        # Read the blob content
+                                        blob_data = value.read()
+                                        # Try to decode as text, otherwise keep as bytes
+                                        try:
+                                            processed_row.append(blob_data.decode('utf-8'))
+                                        except (UnicodeDecodeError, AttributeError):
+                                            processed_row.append(blob_data)
+                                    except Exception:
+                                        # If reading fails, use None
+                                        processed_row.append(None)
+                                else:
+                                    processed_row.append(value)
+                            processed_batch.append(tuple(processed_row))
+
                         self.pg_writer.insert_data(
                             table_name,
                             column_names,
-                            batch,
+                            processed_batch,
                             batch_size=batch_size
                         )
-                        rows_copied += len(batch)
-                        pbar.update(len(batch))
+                        rows_copied += len(processed_batch)
+                        if pbar:
+                            pbar.update(len(processed_batch))
+
+                finally:
+                    if pbar:
+                        pbar.close()
 
                 # Re-enable triggers
                 if disable_triggers:
@@ -172,7 +239,8 @@ class DatabaseConverter:
 
     def full_conversion(self, tables: Optional[List[str]] = None,
                        drop_if_exists: bool = False,
-                       batch_size: int = 1000) -> dict:
+                       batch_size: int = 1000,
+                       truncate_existing: bool = False) -> dict:
         """
         Perform complete conversion: schema + data
 
@@ -180,6 +248,7 @@ class DatabaseConverter:
             tables: List of specific tables to convert (None for all)
             drop_if_exists: Whether to drop existing tables
             batch_size: Number of rows to process at a time
+            truncate_existing: Whether to truncate tables before inserting
 
         Returns:
             Dictionary with conversion statistics
@@ -200,7 +269,7 @@ class DatabaseConverter:
 
         # Convert data
         print("\n--- Converting Data ---")
-        stats = self.convert_data(created_tables, batch_size)
+        stats = self.convert_data(created_tables, batch_size, truncate_existing=truncate_existing)
 
         # Print summary
         print("\n=== Conversion Complete ===")

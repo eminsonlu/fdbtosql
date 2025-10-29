@@ -52,11 +52,12 @@ def analyze(fdb_path, fdb_user, fdb_password):
 @click.option('--pg-port', default=5432, help='PostgreSQL port')
 @click.option('--tables', help='Comma-separated list of tables to convert')
 @click.option('--drop-existing', is_flag=True, help='Drop existing tables before creating')
+@click.option('--truncate-existing', is_flag=True, help='Truncate existing tables before inserting data')
 @click.option('--batch-size', default=1000, help='Batch size for data insertion')
 @click.option('--schema-only', is_flag=True, help='Convert only schema (no data)')
 @click.option('--data-only', is_flag=True, help='Convert only data (assumes schema exists)')
 def convert(fdb_path, fdb_user, fdb_password, pg_host, pg_database,
-           pg_user, pg_password, pg_port, tables, drop_existing,
+           pg_user, pg_password, pg_port, tables, drop_existing, truncate_existing,
            batch_size, schema_only, data_only):
     """Convert Firebird database to PostgreSQL"""
 
@@ -75,7 +76,7 @@ def convert(fdb_path, fdb_user, fdb_password, pg_host, pg_database,
                 if data_only:
                     # Data only conversion
                     click.echo("\nConverting data only...")
-                    stats = converter.convert_data(table_list, batch_size)
+                    stats = converter.convert_data(table_list, batch_size, truncate_existing=truncate_existing)
 
                 elif schema_only:
                     # Schema only conversion
@@ -85,7 +86,7 @@ def convert(fdb_path, fdb_user, fdb_password, pg_host, pg_database,
 
                 else:
                     # Full conversion
-                    stats = converter.full_conversion(table_list, drop_existing, batch_size)
+                    stats = converter.full_conversion(table_list, drop_existing, batch_size, truncate_existing)
 
                 click.echo("\nConversion completed successfully!")
 
